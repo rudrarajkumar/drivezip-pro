@@ -764,11 +764,6 @@ fun MilestoneTenScreen() {
                                     else
                                         "Build Full ZIP64 (PDFs + Videos @ $appliedBulkQuality - ${formatSize(activeGrandBytes)})"
                                 )
-                            } {
-                                Text(
-                                    if (isConverting) "⚡ Turbo Cloud Processing (${String.format(Locale.US, "%.1f", jobOverallPercent)}%)..."
-                                    else "⚡ Start Turbo Cloud FFmpeg & Build ZIP64 ($appliedBulkQuality)"
-                                )
                             }
                         }
                     }
@@ -1555,7 +1550,6 @@ private suspend fun scanFolderOrFileRecursive(
             .put("drive_link", driveLink)
             .put("oauth_token", oauthToken)
             .put("api_key", driveApiKey)
-            .put("download_mode", downloadMode)
             .toString()
 
         val req = Request.Builder()
@@ -1665,6 +1659,7 @@ private suspend fun startCloudConversionJob(
             .put("video_overrides", overridesJson)
             .put("oauth_token", oauthToken)
             .put("api_key", driveApiKey)
+            .put("download_mode", downloadMode)
             .toString()
 
         val req = Request.Builder()
