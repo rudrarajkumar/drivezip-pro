@@ -228,6 +228,7 @@ fun MilestoneTenScreen() {
 
     // Conversion & Packaging Job States
     var activeJobId by remember { mutableStateOf("") }
+    var activeDownloadMode by remember { mutableStateOf("ALL") }
     var jobState by remember { mutableStateOf("") }
     var jobOverallPercent by remember { mutableStateOf(0f) }
     var jobCurrentFile by remember { mutableStateOf("") }
@@ -274,6 +275,7 @@ fun MilestoneTenScreen() {
 
     fun applyJobSnapshot(st: JSONObject) {
         activeJobId = st.optString("job_id", activeJobId)
+        activeDownloadMode = st.optString("download_mode", activeDownloadMode).ifBlank { "ALL" }
         jobState = st.optString("state", "")
         jobCurrentFile = st.optString("current_file", "")
         jobProcessedFiles = st.optInt("processed_files", 0)
@@ -356,9 +358,12 @@ fun MilestoneTenScreen() {
         }
     }
 
-    fun launchConversionJob(isRetry: Boolean) {
+    fun launchConversionJob(isRetry: Boolean, mode: String = activeDownloadMode) {
+        activeDownloadMode = mode
         isConverting = true
         zipReady = false
+        zipDownloadedBytes = 0L
+        zipDownloadStatus = ""
         savedLocalZipPath = ""
         jobState = "STARTING"
         if (!isRetry) {
@@ -367,14 +372,14 @@ fun MilestoneTenScreen() {
             jobFileResults = emptyList()
         }
         jobErrors = emptyList()
-        statusBanner = if (isRetry) {
-            "Refreshing Google OAuth token & retrying failed files only (skipping completed)..."
-        } else {
-            "Refreshing token & starting Turbo 4-CPU FFmpeg Conversion..."
+        statusBanner = when {
+            isRetry -> "Refreshing Google OAuth token & retrying failed files only ($mode)..."
+            mode == "PDF_ONLY" -> "Refreshing token & building PDFs-Only ZIP (exact Drive folder paths, skipping videos)..."
+            mode == "VIDEOS_ONLY" -> "Refreshing token & starting Videos-Only Bulk ZIP ($appliedBulkQuality)..."
+            else -> "Refreshing token & starting Full Turbo FFmpeg ZIP64 ($appliedBulkQuality)..."
         }
 
         scope.launch {
-            // Always grab a fresh 60-minute OAuth token right before starting/retrying!
             val freshTok = silentlyRefreshGoogleToken() ?: appliedOauthToken
             val startRes = startCloudConversionJob(
                 rawUrl = appliedBackendUrl,
@@ -383,7 +388,8 @@ fun MilestoneTenScreen() {
                 bulkQuality = appliedBulkQuality,
                 videoOverrides = appliedVideoOverrides,
                 oauthToken = freshTok,
-                driveApiKey = appliedDriveApiKey
+                driveApiKey = appliedDriveApiKey,
+                downloadMode = mode
             )
             startRes.onSuccess { jobObj ->
                 applyJobSnapshot(jobObj)
@@ -706,11 +712,59 @@ fun MilestoneTenScreen() {
                                 color = if (liveGrandTotalBytes < tabletFreeBytes) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
                             )
 
+                            val activeVideoCount = summary.videos.count { v ->
+                                (appliedVideoOverrides[v.id] ?: appliedBulkQuality) != "SKIP"
+                            }
+                            val activeVideosBytes = summary.videos.sumOf { v ->
+                                val q = appliedVideoOverrides[v.id] ?: appliedBulkQuality
+                                if (q == "SKIP") 0L else (v.qualities[q]?.bytes ?: v.origSize)
+                            }
+                            val activeGrandBytes = summary.documentTotalBytes + activeVideosBytes
+
+                            if (summary.documentCount > 0) {
+                                Button(
+                                    onClick = { launchConversionJob(isRetry = false, mode = "PDF_ONLY") },
+                                    enabled = !isConverting && !isDownloadingZip,
+                                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.secondary),
+                                    modifier = Modifier.fillMaxWidth().height(52.dp)
+                                ) {
+                                    Text(
+                                        if (isConverting && activeDownloadMode == "PDF_ONLY")
+                                            "Building PDFs-Only ZIP (${String.format(Locale.US, "%.1f", jobOverallPercent)}%)..."
+                                        else
+                                            "Download PDFs Only ZIP (${summary.documentCount} files - ${formatSize(summary.documentTotalBytes)})"
+                                    )
+                                }
+                            }
+
+                            if (activeVideoCount > 0) {
+                                Button(
+                                    onClick = { launchConversionJob(isRetry = false, mode = "VIDEOS_ONLY") },
+                                    enabled = !isConverting && !isDownloadingZip,
+                                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.tertiary),
+                                    modifier = Modifier.fillMaxWidth().height(52.dp)
+                                ) {
+                                    Text(
+                                        if (isConverting && activeDownloadMode == "VIDEOS_ONLY")
+                                            "Building Videos-Only ZIP (${String.format(Locale.US, "%.1f", jobOverallPercent)}%)..."
+                                        else
+                                            "Download Videos Only ZIP ($activeVideoCount videos @ $appliedBulkQuality - ${formatSize(activeVideosBytes)})"
+                                    )
+                                }
+                            }
+
                             Button(
-                                onClick = { launchConversionJob(isRetry = false) },
+                                onClick = { launchConversionJob(isRetry = false, mode = "ALL") },
                                 enabled = !isConverting && !isDownloadingZip,
                                 modifier = Modifier.fillMaxWidth().height(54.dp)
                             ) {
+                                Text(
+                                    if (isConverting && activeDownloadMode == "ALL")
+                                        "Turbo Cloud Processing (${String.format(Locale.US, "%.1f", jobOverallPercent)}%)..."
+                                    else
+                                        "Build Full ZIP64 (PDFs + Videos @ $appliedBulkQuality - ${formatSize(activeGrandBytes)})"
+                                )
+                            } {
                                 Text(
                                     if (isConverting) "⚡ Turbo Cloud Processing (${String.format(Locale.US, "%.1f", jobOverallPercent)}%)..."
                                     else "⚡ Start Turbo Cloud FFmpeg & Build ZIP64 ($appliedBulkQuality)"
@@ -1501,6 +1555,7 @@ private suspend fun scanFolderOrFileRecursive(
             .put("drive_link", driveLink)
             .put("oauth_token", oauthToken)
             .put("api_key", driveApiKey)
+            .put("download_mode", downloadMode)
             .toString()
 
         val req = Request.Builder()
@@ -1596,7 +1651,8 @@ private suspend fun startCloudConversionJob(
     bulkQuality: String,
     videoOverrides: Map<String, String>,
     oauthToken: String,
-    driveApiKey: String
+    driveApiKey: String,
+    downloadMode: String = "ALL"
 ): Result<JSONObject> = withContext(Dispatchers.IO) {
     try {
         val clean = rawUrl.trimEnd('/')

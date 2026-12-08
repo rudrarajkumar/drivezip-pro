@@ -641,6 +641,7 @@ def run_conversion_and_zip_job(
     video_overrides: Dict[str, str],
     oauth_token: str,
     api_key: str,
+    download_mode: str = "ALL",
 ):
     job_dir = WORK_DIR / job_id
     out_tree = job_dir / "converted_files"
@@ -662,14 +663,18 @@ def run_conversion_and_zip_job(
 
     headers, base_params = build_drive_auth(LIVE_TOKENS.get(job_id, oauth_token), api_key)
 
+    include_docs = download_mode in ("ALL", "PDF_ONLY")
+    include_vids = download_mode in ("ALL", "VIDEOS_ONLY")
     all_items = []
-    for d in scan_data["documents"]:
-        all_items.append({**d, "is_video": False, "target_quality": "Original"})
-    for v in scan_data["videos"]:
-        q_target = video_overrides.get(v["id"], bulk_quality)
-        if q_target == "SKIP":
-            continue
-        all_items.append({**v, "is_video": True, "target_quality": q_target})
+    if include_docs:
+        for d in scan_data["documents"]:
+            all_items.append({**d, "is_video": False, "target_quality": "Original"})
+    if include_vids:
+        for v in scan_data["videos"]:
+            q_target = video_overrides.get(v["id"], bulk_quality)
+            if q_target == "SKIP":
+                continue
+            all_items.append({**v, "is_video": True, "target_quality": q_target})
 
     total_items = max(len(all_items), 1)
     item_progress: Dict[str, float] = {it["id"]: 0.0 for it in all_items}
@@ -687,7 +692,7 @@ def run_conversion_and_zip_job(
 
     # STAGE 1: AGGRESSIVE PARALLEL CLOUD SSD PRE-DOWNLOADER (3 parallel 16-stream aria2c workers)
     # Downloads all PDFs & raw videos to Cloud SSD immediately while Google OAuth token is 100% fresh!
-    dl_pool = ThreadPoolExecutor(max_workers=3)
+    dl_pool = ThreadPoolExecutor(max_workers=6 if download_mode == "PDF_ONLY" else 3)
     dl_futures = {}
 
     def download_worker(idx_num: int, item: dict) -> Path:
@@ -817,7 +822,7 @@ def run_conversion_and_zip_job(
 
         raise RuntimeError(str(last_err))
 
-    with ThreadPoolExecutor(max_workers=2) as enc_pool:
+    with ThreadPoolExecutor(max_workers=4 if download_mode == "PDF_ONLY" else 2) as enc_pool:
         enc_futures = {enc_pool.submit(process_item_complete, idx, it): it for idx, it in enumerate(all_items, start=1)}
         for fut in as_completed(enc_futures):
             it_meta = enc_futures[fut]
@@ -845,7 +850,12 @@ def run_conversion_and_zip_job(
 
     # STAGE 3: PACKAGE CONVERTED FILES INTO UNIFIED ZIP64 (KEEPING out_tree FILES INTACT FOR RETRIES!)
     try:
-        zip_filename = f"{sanitize_filename(scan_data['title'])}_{bulk_quality}.zip"
+        if download_mode == "PDF_ONLY":
+            zip_filename = f"{sanitize_filename(scan_data['title'])}_PDFs_Only.zip"
+        elif download_mode == "VIDEOS_ONLY":
+            zip_filename = f"{sanitize_filename(scan_data['title'])}_Videos_Only_{bulk_quality}.zip"
+        else:
+            zip_filename = f"{sanitize_filename(scan_data['title'])}_{bulk_quality}.zip"
         zip_path = job_dir / zip_filename
         with JOBS_LOCK:
             ACTIVE_JOBS[job_id]["state"] = "PACKAGING_ZIP"
@@ -899,6 +909,7 @@ class StartJobRequest(BaseModel):
     video_overrides: Dict[str, str] = {}
     oauth_token: str = ""
     api_key: str = ""
+    download_mode: str = "ALL"
 
 
 class RefreshTokenRequest(BaseModel):
@@ -964,9 +975,40 @@ def cleanup_cloud_disk(_: bool = Depends(verify_key)):
 
 @app.post("/api/v1/jobs/start")
 def start_job(req: StartJobRequest, _: bool = Depends(verify_key)):
+    mode = (req.download_mode or "ALL").strip().upper()
+    if mode not in ("ALL", "PDF_ONLY", "VIDEOS_ONLY"):
+        mode = "ALL"
+    include_docs = mode in ("ALL", "PDF_ONLY")
+    include_vids = mode in ("ALL", "VIDEOS_ONLY")
+
     resource_id = extract_drive_id(req.drive_link)
     scan_data = scan_drive_recursive(resource_id, req.oauth_token, req.api_key)
-    job_id = f"{resource_id}_{req.bulk_quality}"
+
+    est_v_bytes = 0
+    selected_v_count = 0
+    if include_vids:
+        for v in scan_data["videos"]:
+            q_target = req.video_overrides.get(v["id"], req.bulk_quality)
+            if q_target != "SKIP":
+                est_v_bytes += v["qualities"].get(q_target, {}).get("bytes", v["orig_size"])
+                selected_v_count += 1
+
+    est_d_bytes = scan_data["document_total_bytes"] if include_docs else 0
+    selected_d_count = scan_data["document_count"] if include_docs else 0
+    selected_total = selected_d_count + selected_v_count
+    if selected_total == 0:
+        raise HTTPException(status_code=400, detail=f"No files available for mode '{mode}' in this folder.")
+
+    if mode == "PDF_ONLY":
+        job_id = f"{resource_id}_PDFsOnly"
+        launch_msg = f"Launching 6x Parallel PDF Downloader ({selected_d_count} PDFs/Docs, skipping videos)..."
+    elif mode == "VIDEOS_ONLY":
+        job_id = f"{resource_id}_VideosOnly_{req.bulk_quality}"
+        launch_msg = f"Launching Videos-Only Turbo FFmpeg ({selected_v_count} videos @ {req.bulk_quality})..."
+    else:
+        job_id = f"{resource_id}_{req.bulk_quality}"
+        launch_msg = "Launching 16x aria2c SSD Prefetcher + Dual Hyper FFmpeg Engine..."
+
     CANCEL_FLAGS.discard(job_id)
     if req.oauth_token.strip():
         LIVE_TOKENS[job_id] = req.oauth_token.strip()
@@ -975,26 +1017,19 @@ def start_job(req: StartJobRequest, _: bool = Depends(verify_key)):
         if job_id in ACTIVE_JOBS and ACTIVE_JOBS[job_id]["state"] in ("CONVERTING", "PACKAGING_ZIP"):
             return ACTIVE_JOBS[job_id]
 
-        est_v_bytes = 0
-        for v in scan_data["videos"]:
-            q_target = req.video_overrides.get(v["id"], req.bulk_quality)
-            if q_target != "SKIP":
-                est_v_bytes += v["qualities"].get(q_target, {}).get("bytes", v["orig_size"])
-
-        est_total = scan_data["document_total_bytes"] + est_v_bytes
-
         ACTIVE_JOBS[job_id] = {
             "job_id": job_id,
             "title": scan_data["title"],
             "bulk_quality": req.bulk_quality,
+            "download_mode": mode,
             "state": "STARTING",
             "processed_files": 0,
             "cached_on_ssd": 0,
             "failed_count": 0,
-            "total_files": scan_data["total_files"],
+            "total_files": selected_total,
             "overall_percent": 0.0,
-            "current_file": "Launching 16x aria2c SSD Prefetcher + Dual Hyper FFmpeg Engine...",
-            "estimated_total_bytes": est_total,
+            "current_file": launch_msg,
+            "estimated_total_bytes": est_d_bytes + est_v_bytes,
             "actual_bytes_so_far": 0,
             "file_results": [],
             "errors": [],
@@ -1006,10 +1041,9 @@ def start_job(req: StartJobRequest, _: bool = Depends(verify_key)):
 
     threading.Thread(
         target=run_conversion_and_zip_job,
-        args=(job_id, scan_data, req.bulk_quality, req.video_overrides, req.oauth_token, req.api_key),
+        args=(job_id, scan_data, req.bulk_quality, req.video_overrides, req.oauth_token, req.api_key, mode),
         daemon=True,
     ).start()
-
     return ACTIVE_JOBS[job_id]
 
 
